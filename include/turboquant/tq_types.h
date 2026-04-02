@@ -52,7 +52,10 @@ typedef enum {
     TQ_TYPE_TURBO_KV_3B = 8, /* TurboQuant KV: 2-bit codebook + 1-bit QJL residual */
     TQ_TYPE_TURBO_KV_4B = 9, /* TurboQuant KV: 3-bit codebook + 1-bit QJL residual */
     TQ_TYPE_TURBO_KV_1B = 10,/* TurboQuant KV: 1-bit Hamming (sign only)           */
-    TQ_TYPE_COUNT     = 11
+    TQ_TYPE_TURBO_KV_2B_MSE    = 11, /* 2-bit codebook only (no QJL)               */
+    TQ_TYPE_TURBO_KV_2B_SCALAR = 12, /* 2-bit codebook + global scalar 1/α         */
+    TQ_TYPE_TURBO_KV_2B_DUAL   = 13, /* 2-bit codebook + IP-optimized dual-LUT     */
+    TQ_TYPE_COUNT     = 14
 } tq_type;
 
 /* ============================================================
@@ -216,6 +219,19 @@ typedef struct {
     uint8_t  signs[TQ_BK / 8]; /* 1 bit per dim = 16 bytes for 128   */
 } block_tq_turbo_kv_1b;
 
+/* TurboQuant KV 2-bit: pure codebook, no QJL residual.
+ * Same pipeline as turbo_kv_3b but without QJL sign hash.
+ * Layout: norm(2) + pad(2) + rht_seed(4) + mse_2bit(32) = 40 bytes
+ * Compression ratio: 128*4 / 40 = 12.8x vs FP32, 256 / 40 = 6.4x vs FP16
+ * Shared by all three 2b variants (mse, scalar, dual) — they differ only in attention.
+ */
+typedef struct {
+    uint16_t norm;                     /* L2 norm of original vector (fp16)  */
+    uint16_t _pad;                     /* alignment padding                  */
+    uint32_t rht_seed;                 /* RHT random seed for this block     */
+    uint8_t  mse_indices[TQ_BK / 4];  /* 2-bit packed codebook indices (32B) */
+} block_tq_turbo_kv_2b;
+
 /* ============================================================
  * Block size verification (compile-time, C/C++ compatible)
  * Uses negative-size array trick for universal compatibility.
@@ -231,5 +247,6 @@ TQ_CHECK_SIZE(block_tq_mixed_4b8, 4 + TQ_MIXED_OUTLIERS + TQ_MIXED_OUTLIERS * 2 
 TQ_CHECK_SIZE(block_tq_turbo_kv_3b, 8 + TQ_BK / 4 + TQ_BK / 8);
 TQ_CHECK_SIZE(block_tq_turbo_kv_4b, 8 + TQ_BK * 3 / 8 + TQ_BK / 8);
 TQ_CHECK_SIZE(block_tq_turbo_kv_1b, 8 + TQ_BK / 8);
+TQ_CHECK_SIZE(block_tq_turbo_kv_2b, 8 + TQ_BK / 4);
 
 #endif /* TQ_TYPES_H */
