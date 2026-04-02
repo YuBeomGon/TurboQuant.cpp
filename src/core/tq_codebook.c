@@ -48,6 +48,47 @@ static const float* const CODEBOOKS[5] = {
 static const int CODEBOOK_SIZES[5] = {0, 2, 4, 8, 16};
 
 /* ============================================================
+ * IP-optimized codebooks for inner product bias correction
+ *
+ * For each bin j of the Lloyd-Max quantizer:
+ *   c_mse_j = E[Y | Y in bin_j]          (MSE-optimal, already above)
+ *   c_ip_j  = sign(c_j) * sqrt(E[Y^2 | bin_j])  (preserves 2nd moment)
+ *
+ * Jensen's inequality guarantees c_j^2 < E[Y^2 | bin_j] for continuous
+ * distributions, so |c_ip_j| > |c_mse_j| always.
+ *
+ * Global attenuation factor alpha(b) = E[X * Q_mse(X)] / E[X^2]
+ * for N(0,1) input. 1/alpha scales dot products to correct bias.
+ * ============================================================ */
+
+/* 2-bit IP codebook: c_ip_j = sign(c_j) * sqrt(E[Y^2 | bin_j]) */
+static const float CODEBOOK_2BIT_IP[4] = {-1.5756f, -0.5310f, 0.5310f, 1.5756f};
+
+/* 3-bit IP codebook */
+static const float CODEBOOK_3BIT_IP[8] = {
+    -2.2380f, -1.3842f, -0.7750f, -0.2530f,
+     0.2530f,  0.7750f,  1.3842f,  2.2380f
+};
+
+/* Attenuation factors: alpha = E[X * Q_mse(X)] / E[X^2] for N(0,1) */
+#define TQ_ALPHA_1BIT 0.6366f   /* 2/pi */
+#define TQ_ALPHA_2BIT 0.8825f
+#define TQ_ALPHA_3BIT 0.9655f
+
+/* IP codebook table (same indexing as CODEBOOKS) */
+static const float* const CODEBOOKS_IP[5] = {
+    NULL,              /* 0 bits: unused */
+    NULL,              /* 1 bit: use Hamming instead */
+    CODEBOOK_2BIT_IP,  /* 2 bits: 4 levels */
+    CODEBOOK_3BIT_IP,  /* 3 bits: 8 levels */
+    NULL               /* 4 bits: alpha ~ 0.99, not needed */
+};
+
+static const float ALPHA_TABLE[5] = {
+    0.0f, TQ_ALPHA_1BIT, TQ_ALPHA_2BIT, TQ_ALPHA_3BIT, 0.9927f
+};
+
+/* ============================================================
  * Codebook quantize: find nearest centroid for each element
  * ============================================================ */
 
@@ -104,4 +145,14 @@ const float* tq_codebook_centroids(int bits) {
 int tq_codebook_levels(int bits) {
     if (bits < 1 || bits > 4) return 0;
     return CODEBOOK_SIZES[bits];
+}
+
+const float* tq_codebook_ip_centroids(int bits) {
+    if (bits < 1 || bits > 4) return NULL;
+    return CODEBOOKS_IP[bits];
+}
+
+float tq_codebook_alpha(int bits) {
+    if (bits < 1 || bits > 4) return 1.0f;
+    return ALPHA_TABLE[bits];
 }
