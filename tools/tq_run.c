@@ -60,6 +60,9 @@ static tq_type parse_kv_type(const char* s) {
     if (strcmp(s, "turbo_kv_3b") == 0) return TQ_TYPE_TURBO_KV_3B;
     if (strcmp(s, "turbo_kv_4b") == 0) return TQ_TYPE_TURBO_KV_4B;
     if (strcmp(s, "turbo_kv_1b") == 0) return TQ_TYPE_TURBO_KV_1B;
+    if (strcmp(s, "turbo_kv_2b_mse") == 0)    return TQ_TYPE_TURBO_KV_2B_MSE;
+    if (strcmp(s, "turbo_kv_2b_scalar") == 0)  return TQ_TYPE_TURBO_KV_2B_SCALAR;
+    if (strcmp(s, "turbo_kv_2b_dual") == 0)    return TQ_TYPE_TURBO_KV_2B_DUAL;
     if (strcmp(s, "qjl_1b") == 0)     return TQ_TYPE_QJL_1B;
     if (strcmp(s, "mixed_4b8") == 0)  return TQ_TYPE_MIXED_4B8;
     fprintf(stderr, "Unknown KV type: %s (using uniform_4b)\n", s);
