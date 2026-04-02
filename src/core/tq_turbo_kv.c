@@ -29,6 +29,8 @@ extern void tq_codebook_quantize(const float* src, uint8_t* dst_indices,
                                   int n, int bits, float inv_std);
 extern void tq_codebook_dequantize(const uint8_t* indices, float* dst,
                                     int n, int bits, float inv_std);
+extern const float* tq_codebook_ip_centroids(int bits);
+extern float tq_codebook_alpha(int bits);
 
 /* ============================================================
  * FP16 helpers (local copies to avoid cross-module dependencies)
@@ -771,5 +773,206 @@ void tq_turbo_kv_1b_attention_ref(const float* query, const void* kv_cache,
         int agree = dim - hamming;
         float score = q_norm * k_norm * scale_factor * (float)(2 * agree - dim);
         scores[seq] = score;
+    }
+}
+
+/* ============================================================
+ * TurboQuant KV 2-bit: quantize (shared by MSE, Scalar, Dual)
+ *
+ * Same pipeline as turbo_kv_3b but WITHOUT QJL residual:
+ *   normalize -> RHT -> 2-bit Lloyd-Max codebook -> pack
+ * No residual_norm, no qjl_signs = smaller block (40 vs 56 bytes).
+ * ============================================================ */
+
+void tq_turbo_kv_2b_quantize_ref(const float* src, void* dst, int n) {
+    block_tq_turbo_kv_2b* block = (block_tq_turbo_kv_2b*)dst;
+    int dim = n;
+    if (dim > TQ_BK) dim = TQ_BK;
+
+    /* Step 1: Compute L2 norm */
+    float norm_sq = 0.0f;
+    for (int i = 0; i < dim; i++) {
+        norm_sq += src[i] * src[i];
+    }
+    float norm = sqrtf(norm_sq);
+    block->norm = tkv_fp32_to_fp16(norm);
+    block->_pad = 0;
+
+    /* Step 2: Normalize */
+    float rotated[TQ_BK];
+    float inv_norm = (norm > 1e-10f) ? (1.0f / norm) : 0.0f;
+    for (int i = 0; i < dim; i++) {
+        rotated[i] = src[i] * inv_norm;
+    }
+    for (int i = dim; i < TQ_BK; i++) {
+        rotated[i] = 0.0f;
+    }
+
+    /* Step 3: RHT */
+    uint32_t seed = TKV_DEFAULT_SEED;
+    block->rht_seed = seed;
+    tq_rht_transform(rotated, dim, seed);
+
+    /* Step 4: 2-bit codebook quantize + pack */
+    float inv_std = sqrtf((float)dim);
+    uint8_t indices[TQ_BK];
+    tq_codebook_quantize(rotated, indices, dim, 2, inv_std);
+    pack_2bit(indices, block->mse_indices, dim);
+}
+
+/* ============================================================
+ * TurboQuant KV 2-bit: dequantize (MSE codebook, shared)
+ * ============================================================ */
+
+void tq_turbo_kv_2b_dequantize_ref(const void* src, float* dst, int n) {
+    const block_tq_turbo_kv_2b* block = (const block_tq_turbo_kv_2b*)src;
+    int dim = n;
+    if (dim > TQ_BK) dim = TQ_BK;
+
+    float norm = tkv_fp16_to_fp32(block->norm);
+    uint32_t seed = block->rht_seed;
+
+    /* Dequantize in rotated space using MSE codebook */
+    float inv_std = sqrtf((float)dim);
+    uint8_t indices[TQ_BK] = {0};
+    unpack_2bit(block->mse_indices, indices, dim);
+
+    float rotated[TQ_BK];
+    tq_codebook_dequantize(indices, rotated, dim, 2, inv_std);
+
+    /* Inverse RHT */
+    tq_rht_inverse(rotated, dim, seed);
+
+    /* Scale by original norm */
+    for (int i = 0; i < dim; i++) {
+        dst[i] = rotated[i] * norm;
+    }
+}
+
+/* ============================================================
+ * TurboQuant KV 2-bit MSE: attention (no bias correction)
+ *
+ * Pure MSE codebook dot product. Serves as baseline to measure
+ * the effect of scalar and dual-LUT corrections.
+ * ============================================================ */
+
+void tq_turbo_kv_2b_mse_attention_ref(const float* query, const void* kv_cache,
+                                       float* scores, int seq_len, int head_dim) {
+    const block_tq_turbo_kv_2b* blocks = (const block_tq_turbo_kv_2b*)kv_cache;
+    int dim = head_dim;
+    if (dim > TQ_BK) dim = TQ_BK;
+
+    /* RHT(query) computed ONCE */
+    float q_rot[TQ_BK];
+    memcpy(q_rot, query, (size_t)dim * sizeof(float));
+    for (int i = dim; i < TQ_BK; i++) q_rot[i] = 0.0f;
+    tq_rht_transform(q_rot, dim, TKV_DEFAULT_SEED);
+
+    float inv_std = sqrtf((float)dim);
+
+    for (int seq = 0; seq < seq_len; seq++) {
+        const block_tq_turbo_kv_2b* block = &blocks[seq];
+        float norm = tkv_fp16_to_fp32(block->norm);
+
+        /* Dequantize in rotated space */
+        uint8_t indices[TQ_BK] = {0};
+        unpack_2bit(block->mse_indices, indices, dim);
+        float rotated[TQ_BK];
+        tq_codebook_dequantize(indices, rotated, dim, 2, inv_std);
+
+        /* Dot product in rotated space */
+        float dot = 0.0f;
+        for (int d = 0; d < dim; d++) {
+            dot += q_rot[d] * rotated[d];
+        }
+
+        scores[seq] = norm * dot;
+    }
+}
+
+/* ============================================================
+ * TurboQuant KV 2-bit Scalar: attention (global 1/α correction)
+ *
+ * Multiplies the MSE dot product by 1/α to correct systematic
+ * attenuation. α = 0.8825 for 2-bit → 1/α ≈ 1.1331.
+ * Based on Van Vleck-Middleton correction (1943/1966).
+ * ============================================================ */
+
+void tq_turbo_kv_2b_scalar_attention_ref(const float* query, const void* kv_cache,
+                                          float* scores, int seq_len, int head_dim) {
+    const block_tq_turbo_kv_2b* blocks = (const block_tq_turbo_kv_2b*)kv_cache;
+    int dim = head_dim;
+    if (dim > TQ_BK) dim = TQ_BK;
+
+    float q_rot[TQ_BK];
+    memcpy(q_rot, query, (size_t)dim * sizeof(float));
+    for (int i = dim; i < TQ_BK; i++) q_rot[i] = 0.0f;
+    tq_rht_transform(q_rot, dim, TKV_DEFAULT_SEED);
+
+    float inv_std = sqrtf((float)dim);
+    float inv_alpha = 1.0f / tq_codebook_alpha(2);  /* 1/0.8825 ≈ 1.1331 */
+
+    for (int seq = 0; seq < seq_len; seq++) {
+        const block_tq_turbo_kv_2b* block = &blocks[seq];
+        float norm = tkv_fp16_to_fp32(block->norm);
+
+        uint8_t indices[TQ_BK] = {0};
+        unpack_2bit(block->mse_indices, indices, dim);
+        float rotated[TQ_BK];
+        tq_codebook_dequantize(indices, rotated, dim, 2, inv_std);
+
+        float dot = 0.0f;
+        for (int d = 0; d < dim; d++) {
+            dot += q_rot[d] * rotated[d];
+        }
+
+        scores[seq] = norm * dot * inv_alpha;
+    }
+}
+
+/* ============================================================
+ * TurboQuant KV 2-bit Dual-LUT: attention (IP-optimized codebook)
+ *
+ * Uses a different codebook for dot product computation:
+ *   c_ip_j = sign(c_mse_j) * sqrt(E[Y^2 | bin_j])
+ * This preserves the 2nd moment (E[||Q(x)||^2] = E[||x||^2]),
+ * eliminating inner product attenuation without any extra bits.
+ *
+ * The quantization indices are the same (MSE-optimal encoding),
+ * only the decoding lookup table changes for attention.
+ * Based on MMSE estimation theory (Lee, Raginsky & Moulin, 2015).
+ * ============================================================ */
+
+void tq_turbo_kv_2b_dual_attention_ref(const float* query, const void* kv_cache,
+                                        float* scores, int seq_len, int head_dim) {
+    const block_tq_turbo_kv_2b* blocks = (const block_tq_turbo_kv_2b*)kv_cache;
+    int dim = head_dim;
+    if (dim > TQ_BK) dim = TQ_BK;
+
+    float q_rot[TQ_BK];
+    memcpy(q_rot, query, (size_t)dim * sizeof(float));
+    for (int i = dim; i < TQ_BK; i++) q_rot[i] = 0.0f;
+    tq_rht_transform(q_rot, dim, TKV_DEFAULT_SEED);
+
+    float inv_std = sqrtf((float)dim);
+    float std_val = (inv_std > 1e-10f) ? (1.0f / inv_std) : 1.0f;
+    const float* ip_centroids = tq_codebook_ip_centroids(2);
+
+    for (int seq = 0; seq < seq_len; seq++) {
+        const block_tq_turbo_kv_2b* block = &blocks[seq];
+        float norm = tkv_fp16_to_fp32(block->norm);
+
+        /* Unpack indices */
+        uint8_t indices[TQ_BK] = {0};
+        unpack_2bit(block->mse_indices, indices, dim);
+
+        /* Dot product using IP codebook instead of MSE codebook */
+        float dot = 0.0f;
+        for (int d = 0; d < dim; d++) {
+            float reconstructed = ip_centroids[indices[d]] * std_val;
+            dot += q_rot[d] * reconstructed;
+        }
+
+        scores[seq] = norm * dot;
     }
 }
